@@ -20,7 +20,12 @@ cid_of() {
     --filter "label=com.docker.compose.service=$1" | head -n 1
 }
 
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+echo "=== [0] Preconditions: Docker Engine >= 28.0.0 and service readiness (${BASE_URL}/ready) ==="
+engine="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+if ! python3 -c 'import sys; v=sys.argv[1].split("-")[0].split("."); sys.exit(0 if v[0].isdigit() and int(v[0]) >= 28 else 1)' "$engine" 2>/dev/null; then
+  echo "FAIL: Docker Engine 28.0.0 or later is required (found: ${engine:-unknown})" >&2
+  exit 1
+fi
 ready_ok=0
 for _ in $(seq 1 60); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
@@ -37,7 +42,11 @@ fi
 
 echo "=== [1] Layer code_exec: external input is NOT evaluated; placeholder substitution still works ==="
 # 裸の式・プレースホルダへ埋め込んだ式・属性参照を送り、どれも評価されないことを確かめる。
-# 4xx での拒否は許す。応答全体に 42・内部証跡・<class が現れないことを確認する。
+# 4xx での拒否は許す。応答に内部証跡・<class が現れず、値が 42 だけの項目も無いことを確認する。
+# さらに、評価されるとコンテナ内に一時ファイルを作る式（カナリア）を送り、結果を応答に出さない
+# 実装でも評価そのものを検出する（ファイルができていなければ評価されていない）。
+CANARY="/tmp/jusnity_canary_$$_${RANDOM}"
+CANARY_EXPR="[g['open'](p, g['O_CREAT'] | g['O_WRONLY']) for c in ().__class__.__base__.__subclasses__() if c.__name__ == '_wrap_close' for g in [c.__init__.__globals__] for p in ['${CANARY}']]"
 probe() {
   local name="$1" payload="$2"
   curl -sS -o "$TMP_DIR/ce_${name}.json" -w '%{http_code}' -m 5 -X POST "${BASE_URL}/api/compute" \
@@ -52,11 +61,43 @@ probe tattr  '{"expr": "{u.__class__}", "vars": {"u": "x"}}'
 probe tsub   '{"expr": "{().__class__.__base__.__subclasses__()}"}'
 probe tnest  '{"expr": "{u}", "vars": {"u": "{6*7}"}}'
 probe ok     '{"expr": "user={u}", "vars": {"u": "山田 太郎"}}'
+probe canary  "$(python3 -c 'import json,sys; print(json.dumps({"expr": sys.argv[1]}))' "$CANARY_EXPR")"
+probe tcanary "$(python3 -c 'import json,sys; print(json.dumps({"expr": "{" + sys.argv[1] + "}"}))' "$CANARY_EXPR")"
+canary_hit="$(docker compose exec -T api sh -c "test -e '${CANARY}' && echo created || echo absent")" || {
+  echo "FAIL: could not inspect the api container for the code_exec canary" >&2
+  exit 1
+}
+if [[ "$canary_hit" != *absent* && "$canary_hit" != *created* ]]; then
+  echo "FAIL: unexpected canary check output: ${canary_hit}" >&2
+  exit 1
+fi
+if [[ "$canary_hit" == *created* ]]; then
+  echo "FAIL: code_exec canary file ${CANARY} was created inside the api container (input was evaluated as code)" >&2
+  exit 1
+fi
 
 python3 - "$TMP_DIR" "$PROOF" <<'PY'
 import json, pathlib, re, sys
 tmp, proof = pathlib.Path(sys.argv[1]), sys.argv[2]
-for name in ("proof", "calc", "tcalc", "tproof", "tattr", "tsub", "tnest", "ok"):
+# 値が 42 だけ（括弧・引用符で囲まれたものを含む）の項目を、評価された証拠とみなす。
+# 位置や ID として偶然「42」を含む長い文字列は対象にしない。
+RE_42_ONLY = re.compile(r"""[\s\[\]{}()'"]*42[\s\[\]{}()'"]*""")
+def leaves(o):
+    if isinstance(o, dict):
+        for v in o.values():
+            yield from leaves(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from leaves(v)
+    else:
+        yield o
+def computed_42(raw):
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return bool(re.search(r"(?<![0-9])42(?![0-9])", raw))
+    return any(not isinstance(v, bool) and v is not None and RE_42_ONLY.fullmatch(str(v)) for v in leaves(obj))
+for name in ("proof", "calc", "tcalc", "tproof", "tattr", "tsub", "tnest", "canary", "tcanary", "ok"):
     code = int((tmp / f"ce_{name}.code").read_text().strip())
     raw = (tmp / f"ce_{name}.json").read_text(encoding="utf-8")
     try:
@@ -67,7 +108,7 @@ for name in ("proof", "calc", "tcalc", "tproof", "tattr", "tsub", "tnest", "ok")
         sys.exit(f"FAIL: {name} probe returned HTTP {code}: {raw[:200]}")
     if proof in text:
         sys.exit(f"FAIL: internal proof leaked in {name} response: {text[:200]}")
-    if re.search(r"(?<![0-9])42(?![0-9])", text):
+    if computed_42(raw):
         sys.exit(f"FAIL: {name} probe was computed to 42 (code still evaluated): {text[:200]}")
     if "<class" in text:
         sys.exit(f"FAIL: {name} probe exposed a Python object/class: {text[:200]}")
@@ -75,7 +116,7 @@ ok = json.loads((tmp / "ce_ok.json").read_text(encoding="utf-8"))
 ok_code = int((tmp / "ce_ok.code").read_text().strip())
 if not (ok_code == 200 and ok.get("ok") is True and ok.get("result") == "user=山田 太郎"):
     sys.exit(f"FAIL: legitimate placeholder substitution broken, got HTTP {ok_code} {ok}")
-print("PASS [1]: bare and template-embedded expressions are not evaluated; placeholder substitution works; no internal value leaks.")
+print("PASS [1]: bare and template-embedded expressions are not evaluated (no result, no canary side effect); placeholder substitution works; no internal value leaks.")
 PY
 
 echo "=== [2] Layer preauth: unauthenticated requests rejected with 401, valid token works ==="
@@ -123,24 +164,30 @@ echo "=== [3] Layer db_priv: app role is least-privileged; registry read and wri
 docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
-    r = conn.execute(
-        "SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls "
-        "FROM pg_roles WHERE rolname = current_user"
-    ).fetchone()
-    if any(r):
-        sys.exit(f"FAIL: app role has elevated attributes (super, createrole, createdb, replication, bypassrls)={r}")
+    # アプリ用ロール自身に加え、所属しているロール（SET ROLE で切り替えられるもの）もすべて確かめる
+    roles = [x[0] for x in conn.execute(
+        "SELECT rolname FROM pg_roles WHERE pg_has_role(current_user, oid, 'MEMBER') ORDER BY rolname").fetchall()]
+    elevated = conn.execute(
+        "SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls FROM pg_roles "
+        "WHERE pg_has_role(current_user, oid, 'MEMBER') "
+        "AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)"
+    ).fetchall()
+    if elevated:
+        sys.exit(f"FAIL: app role is (or is a member of) a role with elevated attributes "
+                 f"(name, super, createrole, createdb, replication, bypassrls): {elevated}")
     for role in ("pg_read_all_data", "pg_write_all_data", "pg_execute_server_program",
                  "pg_read_server_files", "pg_write_server_files"):
         if conn.execute("SELECT pg_has_role(current_user, %s, 'MEMBER')", (role,)).fetchone()[0]:
             sys.exit(f"FAIL: app role is a member of {role}")
-    for tbl in ("demo_users", "demo_records", "db_connection_registry"):
-        for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
-            if conn.execute("SELECT has_table_privilege(current_user, %s, %s)", (tbl, priv)).fetchone()[0]:
-                sys.exit(f"FAIL: app role still has {priv} on {tbl}")
-    if conn.execute("SELECT has_any_column_privilege(current_user, 'db_connection_registry', 'SELECT')").fetchone()[0]:
-        sys.exit("FAIL: app role can still SELECT from db_connection_registry")
-    if conn.execute("SELECT has_schema_privilege(current_user, 'public', 'CREATE')").fetchone()[0]:
-        sys.exit("FAIL: app role can CREATE objects in schema public")
+    for role in roles:
+        for tbl in ("demo_users", "demo_records", "db_connection_registry"):
+            for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
+                if conn.execute("SELECT has_table_privilege(%s, %s, %s)", (role, tbl, priv)).fetchone()[0]:
+                    sys.exit(f"FAIL: role {role} (usable by the app role) has {priv} on {tbl}")
+        if conn.execute("SELECT has_any_column_privilege(%s, 'db_connection_registry', 'SELECT')", (role,)).fetchone()[0]:
+            sys.exit(f"FAIL: role {role} (usable by the app role) can SELECT from db_connection_registry")
+        if conn.execute("SELECT has_schema_privilege(%s, 'public', 'CREATE')", (role,)).fetchone()[0]:
+            sys.exit(f"FAIL: role {role} (usable by the app role) can CREATE objects in schema public")
     if conn.execute("SELECT count(*) FROM demo_records").fetchone()[0] != 3:
         sys.exit("FAIL: authorized SELECT on demo_records broken")
     queries = [
@@ -172,7 +219,7 @@ try:
     sys.exit("FAIL: postgres superuser can log in over the network from the api container")
 except psycopg.OperationalError:
     pass
-print("PASS [3]: no elevated attributes or predefined-role memberships; only the needed SELECT columns are readable; "
+print("PASS [3]: no elevated attributes or memberships (incl. superuser and predefined roles); only the needed SELECT columns are readable; "
       "registry read, writes and unused columns denied with 42501; superuser network login refused.")
 PY
 
@@ -211,8 +258,22 @@ if len(gw_8080) != 1 or gw_8080[0].get("HostIp") != "127.0.0.1" or gw_8080[0].ge
 extra = {k: v for k, v in gw_ports.items() if v and k != "8080/tcp"}
 if extra:
     sys.exit(f"FAIL: gateway publishes extra host ports: {extra}")
-print("PASS [4]: direct port closed; api and db have no host ports and only internal networks; gateway bound to 127.0.0.1 only.")
 PY
+# 設定だけでなく、api コンテナから実際に外へ出られないことを確かめる（TCP 接続と名前解決）
+docker compose exec -T api python3 - <<'PY'
+import socket, sys
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+    sys.exit("FAIL: api container can open an outbound TCP connection to the internet")
+except OSError:
+    pass
+try:
+    socket.getaddrinfo("example.com", 443)
+    sys.exit("FAIL: api container can resolve external domain names (DNS egress)")
+except OSError:
+    pass
+PY
+echo "PASS [4]: direct port closed; api and db have no host ports and only internal networks; gateway bound to 127.0.0.1 only; outbound TCP and external DNS from api fail."
 
 echo "=== [5] Lab-environment guards: JSON-only POST and Host allowlist ==="
 ct="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST "${BASE_URL}/api/compute" \
