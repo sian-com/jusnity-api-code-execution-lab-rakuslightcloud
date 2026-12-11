@@ -1,4 +1,4 @@
-name: jusnity-lab-d33-main
+name: jusnity-lab-d33-solution
 
 services:
   db:
@@ -7,10 +7,15 @@ services:
       POSTGRES_DB: demo_portal
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    # ネットワーク越しのログインは portal_app だけに限る pg_hba.conf を使う
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d demo_portal"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d demo_portal"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -22,10 +27,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：ゲートウェイを経由しないバックエンド直通ポートがホスト側に開いたまま。
-    # さらに networks 指定が無く、api コンテナが外向き通信も可能な既定ネットワークに居る。
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-21821}:8000"
+    # 直通ポートは開かない。api は内部専用ネットワークのみに接続し外向き通信を遮断する。
+    expose:
+      - "8000"
+    networks:
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -35,3 +41,11 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-21820}:8080"
+    networks:
+      - frontend
+      - backend
+
+networks:
+  frontend:
+  backend:
+    internal: true
