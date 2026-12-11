@@ -81,7 +81,14 @@ if ! echo "$direct_resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); 
   echo "FAIL: expected direct backend port ${DIRECT_PORT} to serve the api on vulnerable main" >&2
   exit 1
 fi
-api_cid="$(docker compose ps -q api)"
+PROJECT="$(docker compose config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+api_cid="$(docker container ls -q --no-trunc \
+  --filter "label=com.docker.compose.project=${PROJECT}" \
+  --filter "label=com.docker.compose.service=api" | head -n 1)"
+if [[ -z "$api_cid" ]]; then
+  echo "FAIL: api container not found for project ${PROJECT}" >&2
+  exit 1
+fi
 external_net="$(python3 - "$api_cid" <<'PY'
 import json, subprocess, sys
 cid = sys.argv[1]
